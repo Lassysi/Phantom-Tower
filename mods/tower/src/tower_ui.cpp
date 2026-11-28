@@ -390,15 +390,76 @@ private:
         if (!t || !ue::Live(t)) return;
         if (auto* f = pe::FindFunction(ue::ClassOf(t), "SetFocus")) { Args a(f); pe::Call(t, f, a.buf.data()); }
     }
+    // 方向：0 上 / 1 下 / 2 左 / 3 右（十字键与左摇杆已在前一步合成同一个方向）
+    static int DirOf(WORD pressed) {
+        if (pressed & 0x0001) return 0;
+        if (pressed & 0x0002) return 1;
+        if (pressed & 0x0004) return 2;
+        if (pressed & 0x0008) return 3;
+        return -1;
+    }
+    // 塔自己记的焦点。原来每次都用 Focused() 现读：CommonUI 按钮的焦点在内部按钮上，
+    // 外层 HasAnyUserFocus 常为假，读不到就把确认落到 targets[0]（驿站的第一个商品）——
+    // 玩家在 驿站 选分类按 A，反而买走第一件商品 / 关掉菜单（2026-11-28 反馈）
+    void SyncPadFocus(const std::vector<UObject*>& targets, bool applyFocus = true) {
+        if (padFocus_ && ue::Live(padFocus_) && std::find(targets.begin(), targets.end(), padFocus_) != targets.end()) {
+            if (applyFocus && !Focused(padFocus_)) FocusOn(padFocus_);
+            return;
+        }
+        UObject* native = FocusedTarget(targets);
+        padFocus_ = native ? native : (targets.empty() ? nullptr : targets.front());
+        if (padFocus_ && !native && applyFocus) FocusOn(padFocus_);
+        if (padFocus_) padFocused_ = true;
+    }
+    // 按屏幕位置找那个方向上的邻居。原来按插入顺序 ±1 走：一格里「刷新 / 选择」上下（或左右）排，
+    // 按右就从「刷新」跳到下一格的「刷新」，永远够不到同一格的「选择」（2026-11-28 海克斯页反馈）
+    // 返回 -2 = 当前按钮量不到位置（还没排版）；-1 = 这个方向没有邻居（应该什么都不做）
+    // 规则：优先「同一条行/列──垂直于移动方向上有重叠」，其次才考虑斜的。
+    // 原来只按中心距离打分，一排里的近邻会被下一排更靠近中心的按钮抢走
+    // （2026-11-28：「语言」按右走到「整备」而不是同一行的「进入驿站」；「饰品」按下去到「上一页」而不是正下方的「交易」）
+    int DirNeighbor(const std::vector<UObject*>& targets, UObject* cur, int dir) {
+        double cl = 0, ct = 0, cr = 0, cb = 0;
+        if (!cur || !AbsRect(cur, &cl, &ct, &cr, &cb)) return -2;
+        const bool horizontal = (dir == 2 || dir == 3);
+        int best = -1; double bestScore = 0;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            UObject* t = targets[i];
+            if (!t || t == cur) continue;
+            double l = 0, tp = 0, r = 0, b = 0;
+            if (!AbsRect(t, &l, &tp, &r, &b)) continue;
+            const double dx = (l + r) / 2 - (cl + cr) / 2, dy = (tp + b) / 2 - (ct + cb) / 2;
+            double primary = 0;
+            switch (dir) {
+                case 0: primary = -dy; break;
+                case 1: primary = dy;  break;
+                case 2: primary = -dx; break;
+                default: primary = dx; break;
+            }
+            if (primary <= 1) continue;                          // 不在这个方向上
+            const double overlap = horizontal ? (std::min(cb, b) - std::max(ct, tp))   // 同一行
+                                              : (std::min(cr, r) - std::max(cl, l));  // 同一列
+            const double perp = horizontal ? std::abs(dy) : std::abs(dx);
+            // 同一行/列的邻居：只按前进距离排；不同行/列的：重罚，只有没有同行邻居时才会被选中
+            const double score = overlap > 0 ? primary + perp * 0.5 : primary + perp * 2 + 400;
+            if (best < 0 || score < bestScore) { best = static_cast<int>(i); bestScore = score; }
+        }
+        return best;
+    }
     void PadAssist(WORD pressed, WORD held, unsigned long long now) {
-        if (!open_ || !Foreground() || lastMouseAt_ > lastPadAt_ || now - openedAt_ < 400) { padConfirmAt_ = padConfirmReleasedAt_ = padNavAt_ = 0; padConfirmTarget_ = nullptr; return; }
+        if (!open_ || !Foreground() || lastMouseAt_ > lastPadAt_ || now - openedAt_ < 400) {
+            padConfirmAt_ = padConfirmReleasedAt_ = padNavAt_ = 0;
+            padConfirmTarget_ = nullptr; padFocus_ = nullptr;
+            return;
+        }
         if (pressed & (0x1000 | 0x4000)) {
             padConfirmAt_ = now; padConfirmReleasedAt_ = 0; padClicksAtPress_ = uiClicks_;
-            padConfirmTarget_ = FocusedTarget(PadTargets());
+            SyncPadFocus(PadTargets(), false);  // 确认时不重复 SetFocus：把焦点移出模态有可能让原生把对话框收掉
+            padConfirmTarget_ = padFocus_;  // 按下的那一刻塔的焦点，松开后按它执行
         }
-        if (pressed & 0x000F) {
+        const int pressedDir = DirOf(pressed);
+        if (pressedDir >= 0) {
             padNavAt_ = now;
-            padNavDir_ = (pressed & (0x0001 | 0x0004)) ? -1 : 1;
+            padNavDir_ = pressedDir;
             // Native navigation can run before this game-thread tick. Compare
             // with the preceding frame, not the already-moved current focus.
             padNavFrom_ = padLastFocus_ ? padLastFocus_ : FocusedTarget(PadTargets());
@@ -409,13 +470,20 @@ private:
             if (uiClicks_ != padClicksAtPress_ || !open_) return;  // 原生已经处理了这次确认
             const auto targets = PadTargets();
             UObject* t = padConfirmTarget_; padConfirmTarget_ = nullptr;
-            if (t && std::find(targets.begin(), targets.end(), t) != targets.end() && ue::Live(t) && Focused(t)) {
+            if (t && ue::Live(t) && std::find(targets.begin(), targets.end(), t) != targets.end()) {
                 if (!gate_.Accept(now, ConfirmInputs())) return;
                 // pe::Call deliberately invokes the original ProcessEvent and
                 // bypasses our interceptor. Dispatch our own action exactly
                 // once; a native click observed during release cancels this.
                 if (padAssistLogs_++ < 20) pbz::log::Info("影塔界面：手柄确认由塔直接执行（原生未处理）");
-                if (RowIndex(t) >= 0) { ++uiClicks_; OnRowClicked(t); }
+                if (RowIndex(t) >= 0) {
+                    const int row = RowIndex(t);
+                    ++uiClicks_; OnRowClicked(t);
+                    if (open_) padActedAt_ = now;
+                    // 记住这一行：原生收窗重开（或买完东西回来）后把焦点放回原处，
+                    // 不要让玩家每次都从「上一页」重新挪（2026-11-28 实机反馈）
+                    if (row >= 0) { padRestoreRow_ = row; padRestoreAt_ = now + 8000; }
+                }
                 else {
                     const int i = DialogIndex(t);
                     if (i < 0 || i >= static_cast<int>(opts_.size())) return;
@@ -423,21 +491,38 @@ private:
                     CloseDialog(); pendingAct_ = std::move(act); pendingActAt_ = now + 700;
                 }
             } else if (!targets.empty()) {
-                FocusOn(targets[0]);  // 没有焦点：第一下先选中第一项，看得见再按确认
+                SyncPadFocus(targets);  // 没有选中项：第一下先选中第一项，看得见再按确认
                 if (padAssistLogs_++ < 20) pbz::log::Info("影塔界面：手柄确认时没有选中项，先选中第一项");
             }
         }
         if (padNavAt_ && now - padNavAt_ >= 150) {
-            padNavAt_ = 0;
             const auto targets = PadTargets();
-            if (targets.empty()) return;
-            UObject* cur = FocusedTarget(targets);
-            if (cur && cur != padNavFrom_) return;  // 原生导航已经移动了焦点
-            int i = -1;
-            for (size_t k = 0; k < targets.size(); ++k) if (targets[k] == cur) i = static_cast<int>(k);
-            const int n = static_cast<int>(targets.size());
-            const int next = i < 0 ? 0 : std::clamp(i + padNavDir_, 0, n - 1);
-            if (next != i) FocusOn(targets[next]);
+            if (targets.empty()) { padNavAt_ = 0; return; }
+            // 面板刚弹出时还有按钮没排版：这时量不到位置，DirNeighbor 会把它们当不存在，
+            // 于是「按右从下一层直接跳到保存并退出」（2026-11-28 实机：只有每个界面第一次按方向键时出现）。
+            // 等布局完成再动，最多等 600 ms
+            bool laidOut = true;
+            int unmeasured = 0;
+            for (UObject* t : targets) {
+                double l = 0, tp = 0, r = 0, b = 0;
+                if (!AbsRect(t, &l, &tp, &r, &b)) { laidOut = false; ++unmeasured; }
+            }
+            if (!laidOut && now - padNavAt_ < 600) return;
+            padNavAt_ = 0;
+            // 以塔的几何导航为准：原生导航在「下一层 / 整备 / 保存并退出」这一排上会跳回第一个，
+            // 原来“原生移了就跟随”等于把错误结果照单全收（2026-11-28 实机：按右从整备跳回下一层）
+            SyncPadFocus(targets);
+            int next = DirNeighbor(targets, padFocus_, padNavDir_);
+            if (next == -2) {  // 当前按钮还没排版、量不到矩形：退回插入顺序（至少能动）
+                int i = -1;
+                for (size_t k = 0; k < targets.size(); ++k) if (targets[k] == padFocus_) i = static_cast<int>(k);
+                const int step = (padNavDir_ == 0 || padNavDir_ == 2) ? -1 : 1;
+                const int n = static_cast<int>(targets.size());
+                const int cand = i < 0 ? 0 : std::clamp(i + step, 0, n - 1);
+                if (cand != i) next = cand;
+            }
+            // next == -1：这个方向没有邻居，保持不动
+            if (next >= 0) { padFocus_ = targets[static_cast<size_t>(next)]; FocusOn(padFocus_); }
         }
         if (open_ && now >= padNextFocusSample_) {
             padNextFocusSample_ = now + 30;
@@ -1266,6 +1351,7 @@ private:
         };
         rows.body = [this] { return TradeBody(); };
         rows.alive = [] { return towerapi::Growth().shop.Open(); };
+        rows.reShow = [this] { ShowTradePage(); };  // 原生收窗后回到同一个交易页，不要退到驿站
         std::vector<Option> opts;
         opts.push_back({"返回驿站", [this] { shopTab_ = kTradeTab; ShowShopRows(0); }});
         // N9g（用户）：回收页上下翻页（后期几十把，一页 12 把放不下）；首页 / 末页循环
@@ -1545,6 +1631,7 @@ private:
             return b;
         };
         rows.alive = [] { return towerapi::Growth().shop.Open(); };
+        rows.reShow = [this] { ShowShopRows(shopPage_); };  // 收窗重开后停在原页码，不回到第一页
         std::vector<Option> opts;
         opts.push_back({"上一页", [this] { ShowShopRows(shopPage_ - 1); }});
         opts.push_back({"下一页", [this] { ShowShopRows(shopPage_ + 1); }});
@@ -1745,6 +1832,7 @@ private:
             return id >= 0 && id < tower::hex::Count && (i < 3 || x.CanPick(static_cast<tower::hex::Id>(id), x.pending));
         };
         rows.alive = [] { return towerapi::Growth().hexes.pending != 0; };
+        rows.reShow = [this] { ShowHex(); };  // 刷新海克斯后原生收窗：回到同一页海克斯，不要退回上一层
         rows.closes = [](int i) { return i >= 3; };
         rows.act = [](int i) {
             if (i >= 3) return;
@@ -2268,6 +2356,9 @@ private:
         int tab = -1;
         int focusIndex = -1;                             // optional logical row to restore for controller
         std::function<void(int)> onTab;                  // 点分类：就地换内容，不重开窗口
+        // 原生把对话框收掉之后怎么把这一个界面重新打开（手柄按 A 时原生一定会收窗）。
+        // 空 = 退回 ShowMain（会回到上一层，比如熔铸页被带回驿站）
+        std::function<void()> reShow;
         bool hexCards = false;
         bool sideBySide = false;                        // 原生正文在左、海克斯名称在右
         bool statsGrid = false;                         // 双列属性，下方一行海克斯按钮
@@ -2369,7 +2460,7 @@ private:
         for (auto* w : rowCardDetails_) hide(w);
         for (auto* w : rowStats_) hide(w);
     }
-    void ClearRows() { HideInjectedRows(); rows_.reset(); rowBtns_.clear(); rowIcons_.clear(); rowLit_.clear(); rowInput_ = nullptr; rowData_ = 0; rowCols_.clear(); rowCards_ = {}; rowCardDetails_ = {}; rowStats_ = {}; hexAligned_ = {}; hexDone_ = {}; hexShift_ = {}; rowsInjectedAt_ = 0; rowSizer_ = nullptr; fitStep_ = 0; rowHolderSlot_ = nullptr; rowSingle_ = false; rowsInjected_ = false; rowsDrawn_.clear(); rowsDesc_ = nullptr; padLastFocus_ = nullptr; fourthButton_ = nullptr; fourthDeadline_ = 0; }
+    void ClearRows() { HideInjectedRows(); rows_.reset(); rowBtns_.clear(); rowIcons_.clear(); rowLit_.clear(); rowInput_ = nullptr; rowData_ = 0; rowCols_.clear(); rowCards_ = {}; rowCardDetails_ = {}; rowStats_ = {}; hexAligned_ = {}; hexDone_ = {}; hexShift_ = {}; rowsInjectedAt_ = 0; rowSizer_ = nullptr; fitStep_ = 0; rowHolderSlot_ = nullptr; rowSingle_ = false; rowsInjected_ = false; rowsDrawn_.clear(); rowsDesc_ = nullptr; padLastFocus_ = nullptr; padFocus_ = nullptr; fourthButton_ = nullptr; fourthDeadline_ = 0; }
     int RowIndex(UObject* button) const {
         if (!rows_ || !rowsInjected_) return -1;
         for (size_t i = 0; i < rowBtns_.size(); ++i) if (rowBtns_[i] == button) return static_cast<int>(i);
@@ -2491,6 +2582,28 @@ private:
         double l = 0, r = 0;
         if (!AbsSpan(w, &l, &r, scale)) return false;
         *cx = (l + r) / 2; return true;
+    }
+    // 控件在屏幕上的矩形（左、上、右、下）。手柄按位置选相邻按钮要用；
+    // 还没排版（尺寸为 0）返回 false，调用方退回插入顺序
+    bool AbsRect(UObject* w, double* left, double* top, double* right, double* bottom) {
+        static UObject* lib = nullptr;
+        if (!lib || !ue::Live(lib)) if (auto* c = towerperf::ClassNamed("SlateBlueprintLibrary")) lib = towerwidgets::Default(c);
+        auto* geomFn = w && ue::Live(w) ? pe::FindFunction(ue::ClassOf(w), "GetCachedGeometry") : nullptr;
+        auto* absFn = lib ? pe::FindFunction(ue::ClassOf(lib), "GetAbsoluteSize") : nullptr;
+        auto* toAbs = lib ? pe::FindFunction(ue::ClassOf(lib), "LocalToAbsolute") : nullptr;
+        if (!geomFn || !absFn || !toAbs) return false;
+        constexpr size_t kGeom = 0x38;
+        Args g(geomFn); pe::Call(w, geomFn, g.buf.data());
+        std::array<uint8_t, kGeom> geom{}; std::memcpy(geom.data(), g.At("ReturnValue"), kGeom);
+        Args a(absFn); std::memcpy(a.At("Geometry"), geom.data(), kGeom); pe::Call(lib, absFn, a.buf.data());
+        const double aw = ue::Get<double>(a.At("ReturnValue")), ah = ue::Get<double>(a.At("ReturnValue") + 8);
+        if (!std::isfinite(aw) || !std::isfinite(ah) || aw < 2 || ah < 1) return false;
+        Args t(toAbs); std::memcpy(t.At("Geometry"), geom.data(), kGeom);
+        const double local[2] = {0, 0}; std::memcpy(t.At("LocalCoordinate"), local, sizeof local);
+        pe::Call(lib, toAbs, t.buf.data());
+        *left = ue::Get<double>(t.At("ReturnValue")); *top = ue::Get<double>(t.At("ReturnValue") + 8);
+        *right = *left + aw; *bottom = *top + ah;
+        return std::isfinite(*left) && std::isfinite(*top);
     }
     // 用户 2026-11-11：准备页内容超出黑底（属性偏左、海克斯选中动效露在黑底外）。
     // 排版后量对话框里最宽的原生底图，把内容总宽收到「底图宽 - 两侧留白」，再整体平移到底图正中
@@ -2996,6 +3109,17 @@ private:
             if (ue::Live(rowBtns_[i]) && k < static_cast<int>(rows_->tabs.size()))
                 ButtonText(rowBtns_[i], k == rows_->tab ? "【" + rows_->tabs[k] + "】" : rows_->tabs[k]);
         }
+        // 收窗重开后把焦点放回玩家刚才所在的那一行（分类或商品）：原生会把焦点丢到「上一页」上。
+        // 只在刚插完行的那一小段时间里做，避免正常浏览时被拉回去
+        if (padRestoreRow_ >= 0 && lastPadAt_ > lastMouseAt_ && now - rowsInjectedAt_ < 1500) {
+            const size_t idx = static_cast<size_t>(padRestoreRow_);
+            if (now > padRestoreAt_ || idx >= rowBtns_.size() || !ue::Live(rowBtns_[idx]) || !BoolCall(rowBtns_[idx], "IsVisible")) padRestoreRow_ = -1;
+            else {
+                padFocus_ = rowBtns_[idx];
+                FocusOn(padFocus_);
+                padRestoreRow_ = -1;
+            }
+        }
         for (size_t i = 0; i < state.size(); ++i) {
             UObject* b = rowBtns_[i];
             if (!ue::Live(b)) continue;
@@ -3151,6 +3275,7 @@ private:
         openedAt_ = GetTickCount64();
         if (opts_.size() == 4) fourthDeadline_ = openedAt_ + 2500;
         padFocused_ = false;
+        padFocus_ = nullptr;  // 新对话框：焦点从头记，不沿用上一个界面的按钮
         gate_.Open(openedAt_, ConfirmInputs());  // 新输入门：打开前按住 / 连击的确认键不算选择
         if (rows) { rows_ = std::move(*rows); rowsHeader_ = header; rowsBody_ = body; rowsDeadline_ = openedAt_ + 2500; }
         pe::Call(action, activate_, nullptr);
@@ -3315,6 +3440,16 @@ private:
         bool active = false;
         if (d) { uint8_t r[16] = {}; pe::Call(d, isActivated_, r); active = r[0] != 0; }
         if (!active) {
+            // 手柄刚就地操作过（换分类等），原生随后把对话框收掉：这不是玩家的选择，
+            // 按当前状态立刻重开，把闪动压到一帧（这一步目前躲不掉，见修复记录 BUG 2）
+            if (now - padActedAt_ < 600) {
+                std::function<void()> again = rows_ && rows_->reShow ? rows_->reShow : std::function<void()>{};
+                pbz::log::Info("影塔界面：手柄操作后原生收窗，重新打开「{}」", rowsHeader_);
+                open_ = false; gate_.Close(); ClearRows();
+                if (again) { pendingAct_ = std::move(again); pendingActAt_ = now + 1; }
+                else pendingShow_ = now + 1;
+                return;
+            }
             // CommonUI may close on B before PadTick observes it. If no native
             // option ran, preserve the dialog's explicit Back action.
             std::function<void()> back;
@@ -3393,6 +3528,10 @@ private:
     int padNavDir_ = 1, padAssistLogs_ = 0;
     UObject* padNavFrom_ = nullptr;
     UObject* padLastFocus_ = nullptr;
+    UObject* padFocus_ = nullptr;  // 塔自己的焦点（不依赖原生 HasAnyUserFocus）
+    unsigned long long padActedAt_ = 0;  // 手柄刚就地操作过：原生随后收窗就立刻重开
+    int padRestoreRow_ = -1;             // 收窗重开后把焦点放回这一行（-1 = 不需要恢复）
+    unsigned long long padRestoreAt_ = 0;
     unsigned long long padNextFocusSample_ = 0;
     UObject* padConfirmTarget_ = nullptr;
     POINT cursor_{};
