@@ -508,6 +508,16 @@ tower::entry::State Tick(bool actorsReady) {
         if (g_gate.state != tower::entry::State::Waiting) { lastWait.clear(); waitLogs = 0; }
     }
     const int number = g_gate.Step(GetTickCount64(), ready);
+    // 读秒之前先锁视角（2026-11-28 玩家反馈）：场景 / Boss 还没装完时原生世界是冻结的，
+    // 这期间推右摇杆的转向输入会在控制器里累积，等读到秒才一次放出——表现成「视角一直在转，停不下来」。
+    // 读秒一开始就解开：32ffb7d 的设计是读秒期间允许自由转视角，锁移动不锁视角（见 Hold）。
+    const bool waitLook = g_gate.state == tower::entry::State::Waiting;
+    if (waitLook && !g_look && g_pc) g_look = SetBool(g_pc, "SetIgnoreLookInput", "bNewLookInput", true);
+    else if (!waitLook && g_look && g_pc) {
+        if (auto* f = Fn(g_pc, "ResetIgnoreLookInput")) pe::Call(g_pc, f, nullptr);
+        g_look = false;
+        pbz::log::Info("影塔入场：读秒开始，解开视角锁（可自由转视角）");
+    }
     // 原生属性稳定、加载结束、倒计时第一次开始时补满（放行前读回）
     // 2026-11-05 发布版实测：原来到读秒才补，读秒前一旦要等（暂停 / 面板），玩家一直看着上一层打完的血和药。
     // 现在场景加载完、画面可见就补；读秒中才补到的（极少）仍按原来重算读秒
