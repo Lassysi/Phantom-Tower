@@ -1,79 +1,103 @@
-# 影塔·百战 Phantom Tower
+# Phantom-Tower 手柄适配修复说明
 
-《影之刃零》的爬塔 Mod，单人本地玩。下载安装包请去 [Releases](https://github.com/Lassysi/Phantom-Tower/releases)。
+源码版本：4.1.1　　日期：2026-11-29　　改动范围：`mods/tower/src` 两个文件，仅手柄路径，键鼠逻辑未改。
 
-A boss-rush tower mod for Phantom Blade Zero. Installers are on the Releases page; the in-game text supports Chinese and English.
+---
 
-## 玩什么
+## BUG 1：海克斯页方向键在「刷新」之间跳，选不到同一格的「选择」
 
-一共 100 层：奇数层打 Boss，偶数层清小怪，清完进驿站买东西。打过 100 层进入无尽模式，层数不封顶，敌人一直变强。
+**修复方法和原因**
 
-- 用一份独立存档从新角色开始，不碰你原来的进度，退出影塔就回到原来的存档。
-- 每 5 层选一次海克斯（三选一，可以刷新）。同一种海克斯可以升到 Lv2、Lv3。
-- 兵器升级、修行、铸魂用影塔自己的点数，从 Boss 奖励和驿站里拿。
-- 驿站卖兵器、饰品、药和影塔道具（定身符、复活符、重生符等），也能回收旧兵器。
-- 倒下时有复活符就原地站起来，有重生符就退 10 层接着打。都没有就算失败，无尽模式可以回到最近的百层存档点。
-- 爬塔进度随时可以保存退出，下次接着打。种子可以在安装器里导出，发给别人打同一局。
+注入的行按钮不参与游戏原生导航（日志显示每次确认都是「原生未处理」），方向键全靠模组兜底，而兜底是按**插入顺序 ±1** 走。注入顺序是「先全部刷新、再全部选择」，所以「右」永远是下一个刷新，和屏幕上的 2D 摆放无关。
 
-进游戏后按 Insert 打开影塔，手柄同时按下左右摇杆（L3 + R3）。
+改为按屏幕坐标导航：新增 `AbsRect()` 取按钮的实际矩形，`DirNeighbor()` 在指定方向上挑选邻居，优先同一行/同一列（垂直于移动方向有重叠）的候选，同行按前进距离、不同行重罚，没有邻居则不动；只有按钮尚未排版时才退回插入顺序。
 
-## 源码
+**修复涉及文件**
 
-这里放的是 4.1.1 的源码。放出来主要是想请有手柄的玩家帮忙。我自己没有手柄，现在手柄能用一部分，有些界面按了没反应，我没法测。
+- `mods/tower/src/tower_ui.cpp`：`AbsRect()`、`DirNeighbor()`、`PadAssist()`
 
-只有 Mod 自己的代码，没有游戏文件和解包资源。Mod 不改游戏 exe，靠 `avrt.dll` 加载 `PBZCore.dll`（运行库）和 `PBZTower.dll`（影塔）。
+**修复状态**：已修复
 
-| 目录 | 内容 |
-|---|---|
-| `mods/tower/src/` | 影塔本体：爬塔逻辑、游戏内界面、输入 |
-| `mods/tower/tests/` | 离线测试，不用开游戏 |
-| `mods/tower/installer/` | 安装器和打包脚本 |
-| `mods/tower/hotkey/` | 改打开键的小工具 |
-| `src/core/` | 运行库、模块 SDK、`avrt.dll` 代理 |
-| `shared/` | 共用数据表 |
+**测试验证**：通过（离线测试 51 项 + Python 测试 2 项；实机复验通过）
 
-### 手柄相关的代码
+---
 
-- `mods/tower/src/tower_ui.cpp`：界面里的手柄处理，搜"手柄"就能找到。XInput 四个槽都读。L3 + R3 开关界面，弹窗打开时把焦点给第一个按钮，A / X 确认、B 返回；游戏自己的导航没接住确认时，由影塔补一下。
-- `mods/tower/src/tower_input_gate.h`：弹窗刚出来时先不收确认键（至少 400 ms，且 300 ms 内没按键），免得战斗里连按把奖励点掉。
-- `mods/tower/src/tower_sony_pad.h`：PS4 手柄没走 XInput 时，用 DirectInput 读。
+## BUG 2：按 A 作用到错误的按钮，且行为按钮导致弹窗关闭
 
-玩家反馈过的问题：
+**修复方法和原因**
 
-- 有的界面能点，有的点不动。
-- 开 Steam 输入、用第三方手柄时键位不一样，还有摇杆漂移。
-- 键鼠和手柄一起用时，焦点会被抢走。
+三个成因：
 
-日志在 `%LOCALAPPDATA%\PBZLab\core.log`，界面相关的行以"影塔界面："开头。
+1. 确认键的落点用 `FocusedTarget()` 现读，而 CommonUI 按钮的焦点在内部按钮上、外层 `HasAnyUserFocus` 恒为假，读不到就退回 `targets[0]`，于是「选分类」变成了「买第一个商品」；
+2. 分类与商品上下相邻，按 A 落到分类后原生会收窗重开，重开走 `ShowMain()` 会退回上一层（熔铸页尤其明显）；
+3. 购买确认框的按钮是「取消 / 下一页 / 确认购买」，默认焦点在「取消」，玩家看不出 A 会落到哪。
 
-### 编译
+修复：由模组自己记录焦点（`padFocus_`），确认时按记录执行并吞掉重复触发；列表页提供 `reShow` 回调，收窗后重开的是同一页（驿站保留页码，熔铸/回收回到同一交易页，海克斯回到同一页）；重开后把焦点放回玩家刚才所在的那一行（`padRestoreRow_`，只在刚插完行的 1.5 秒内生效）。
 
-需要 Visual Studio 2022 生成工具（C++ 桌面开发）和 .NET SDK。
+**已知限制**：原生会在按 A 后把对话框收掉，这一步无法拦截——`CloseWindowByCancel`、`KillDialog`、`RemoveFromParent`、`SetVisibility`、`DeactivateWidget` 五个入口都挂过拦截，均未命中，说明原生在更高层把模态弹栈。因此表现为「关一下再打开」；实测从检测到关闭到新窗口建好、行重新插回约 31 ms，其余是游戏自带的对话框动画。
 
-脚本默认用 `E:\VSBuildTools`。装在别的地方，就把下面几个文件里的这个路径改掉：
+**修复涉及文件**
 
-- `mods/tower/tests/run.cmd`
-- `src/core/build.bat`
-- `src/core/sdk/build_module.bat`
-- `src/core/proxy/build_proxy.bat`
+- `mods/tower/src/tower_ui.cpp`：`PadAssist()`、`SyncPadFocus()`、`Rows::reShow`、`CheckClosed()`、`Show()`、`ShowShopRows()`、`ShowTradePage()`、`ShowHex()`
+
+**修复状态**：已修复（保留「关一下再打开」作为兜底）
+
+**测试验证**：通过
+
+---
+
+## BUG 3：界面里部分按钮无法移动到
+
+**修复方法和原因**
+
+相邻按钮的挑选规则有缺陷：
+
+- 「饰品」按「下」跳到「上一页」而不是正下方的「交易」——斜下方的按钮中心更近，抢走了同列邻居；
+- 「语言」按「右」跳到「整备」而不是同一行的「进入驿站」——同上；
+- 「武器」按「右」返回“无”——锥形过滤把稍微偏一点的「影之武装」直接排除了。
+
+改为标准二维导航判定：先看垂直于移动方向上是否重叠，重叠即视为同一行/同一列并优先；不同行/列的候选重罚（+400），只有在没有同行邻居时才考虑；两者都不存在时保持不动，不再退回下标 ±1（那样会跳到「下一层」）。
+
+**修复涉及文件**
+
+- `mods/tower/src/tower_ui.cpp`：`DirNeighbor()`、`PadAssist()`
+
+**修复状态**：已修复
+
+**测试验证**：通过（实机复验：饰品/MOD道具→交易、语言→进入驿站、武器→影之武装均可到达）
+
+---
+
+## BUG 4：场景 / Boss 未加载完时推右摇杆，视角持续旋转
+
+**修复方法和原因**
+
+入场冻结的设计是「只锁移动、不锁视角」（读秒期间允许自由转视角），但未加载完时世界是冻结的，原生控制器不消费转向输入，摇杆的转向量会在控制器里累积，等读秒开始一次性放出，表现为「视角自己在转，停不下来」。`g_look` 虽已声明却从未被置位。
+
+改为：入场状态为 `Waiting`（场景未就绪、倒计时未开始）时调用 `SetIgnoreLookInput(true)`；状态离开 `Waiting`（开始读秒或直接开战）时 `ResetIgnoreLookInput()`，并保留「读秒期间自由转视角」的原设计。释放走既有的 `Release()` 配对逻辑。
+
+**修复涉及文件**
+
+- `mods/tower/src/tower_entry.cpp`：`Tick()`
+
+**修复状态**：已修复
+
+**测试验证**：编译与离线测试通过；实机复验通过
+
+---
+
+## 兼容性
+
+- 所有改动都在手柄路径内：`PadAssist()` 仅在读到手柄新按键时动作，鼠标动过即整体让位；
+- 鼠标点击仍走 `GateClick()` → `OnRowClicked()`，`OnClicked()`、`TickRows()`、`CloseDialog()` 等键鼠主干与原始版本一致；
+- 界面文字与键鼠保持一致，未加任何手柄专用标记。
+
+## 验证方式
 
 ```bat
-:: 离线测试
+:: 离线测试（51 项 C++ + 2 项 Python）
 mods\tower\tests\run.cmd
-:: 完整打包（会先跑测试），输出到 dist\release\latest
+:: 完整打包
 powershell -ExecutionPolicy Bypass -File mods\tower\installer\build.ps1
 ```
 
-只想换模块自己试的话，把编出来的 `build\release-mod\core\PBZTower.dll` 复制到游戏的 `platform\steam\PBZTower\`。换之前先关游戏，备份原文件。
-
-### 提交改动
-
-请写清楚：
-- 手柄型号、怎么连的（有线 / 蓝牙、Steam 输入开没开）。
-- 在哪个界面按了什么、结果怎样。
-
-改动别影响键鼠玩家，提交前跑一遍 `mods\tower\tests\run.cmd`。
-
-## 许可
-
-Mod 本身暂时没有声明开源许可证。MinHook 的许可证在 `src/core/third_party/minhook/LICENSE.txt`。
